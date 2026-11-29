@@ -251,6 +251,12 @@
   .reader-orig { display: flex; align-items: center; justify-content: center; margin-top: 20px; padding: 0 16px; text-decoration: none; text-align: center; }
   .chip.offline-chip { align-self: flex-start; margin-top: 4px; padding: 6px 12px; color: #fff; background: var(--green); cursor: pointer; }
   .stale.offline { background: #E6EAE7; color: var(--ink); }
+  #ess-local .local-title { margin: 6px 20px 10px; font-size: 13px; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; color: #0E7490; }
+  #ess-local .list { margin-bottom: 18px; }
+  .card.local-card { box-shadow: inset 4px 0 0 #06B6D4; }
+  .chip.local-card-chip { background: #CFFAFE; color: #155E75; }
+  .chip.flash-card-chip { background: #FEF3C7; color: #92400E; }
+  .outline-btn.repair { border-color: #FDBA74; color: #9A3412; }
   #ess-flash .flash-title { margin: 6px 20px 10px; font-size: 13px; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; color: #B45309; }
   #ess-flash .list { margin-bottom: 18px; }
   .card.flash-card { box-shadow: inset 4px 0 0 #F59E0B; }
@@ -275,6 +281,7 @@
       <div id="ess-stale"></div>
       <div id="ess-later"></div>
       <div id="ess-flash"></div>
+      <div id="ess-local"></div>
       <div class="list" id="ess-list"></div>
       <button class="cta" id="go-fil" type="button"></button>
     </div>

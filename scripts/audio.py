@@ -83,7 +83,8 @@ def script(i):
 
 def main():
     edition = json.load(open(EDITION, encoding='utf-8'))
-    d = datetime.datetime.fromisoformat(edition['generated_at'].replace('Z', '+00:00')) + datetime.timedelta(hours=1)
+    # +6 h : la date du matin pour chacune des 3 éditions (Asie 21 h UTC, Europe 4 h, Amérique 11 h).
+    d = datetime.datetime.fromisoformat(edition['generated_at'].replace('Z', '+00:00')) + datetime.timedelta(hours=6)
     date = f"{DAYS[d.weekday()]} {d.day} {MONTHS[d.month - 1]}" if LANG == 'fr' else f"{DAYS[d.weekday()]}, {MONTHS[d.month - 1]} {d.day}"
     clips = {
         'fr': {
@@ -116,20 +117,41 @@ def main():
             raise RuntimeError('ffmpeg')
         return round(len(samples) / sr, 1)
 
+    # Journal précédent (repris du site) : un article déjà enregistré avec la même voix n'est pas refait,
+    # et les articles des 36 dernières heures restent disponibles pour ceux qui lisent une édition plus ancienne.
+    prev = {}
+    try:
+        prev = json.load(open(os.path.join(OUT, f'{LANG}.json'), encoding='utf-8'))
+    except Exception:
+        pass
+    now = time.time()
+    same_voice = prev.get('voice') == voice
+    old_items = prev.get('items', {}) if same_voice else {}
+    exists = lambda e: os.path.exists(os.path.join(OUT, e['f']))
+
     manifest = {'generated_at': edition['generated_at'], 'voice': voice, 'clips': {}, 'items': {}}
     for name, text in clips.items():
         manifest['clips'][name] = {'f': f'{LANG}/{name}.mp3', 'd': record(text, name)}
-    done = 0
+    done = reused = 0
     for i in items:
+        old = old_items.get(i['url'])
+        if old and exists(old):
+            manifest['items'][i['url']] = {**old, 'at': old.get('at', now)}
+            reused += 1
+            continue
         if (time.time() - start) / 60 > MAX_MINUTES:
             print(f'Limite de {MAX_MINUTES} min atteinte : {done} articles enregistrés.')
             break
         aid = audio_id(i['url'])
         try:
-            manifest['items'][i['url']] = {'f': f'{LANG}/{aid}.mp3', 'd': record(script(i), aid)}
+            manifest['items'][i['url']] = {'f': f'{LANG}/{aid}.mp3', 'd': record(script(i), aid), 'at': now}
             done += 1
         except Exception as e:  # un article raté ne bloque pas le journal
             print(f'✗ {i["url"]}: {e}')
+    for url, e in old_items.items():
+        if url not in manifest['items'] and now - e.get('at', now) < 36 * 3600 and exists(e):
+            manifest['items'][url] = {**e, 'at': e.get('at', now)}
+    print(f'{reused} article(s) repris du journal précédent')
     json.dump(manifest, open(os.path.join(OUT, f'{LANG}.json'), 'w', encoding='utf-8'), ensure_ascii=False)
     total = sum(v['d'] for v in manifest['items'].values())
     print(f'{LANG} : {done} articles, {round(total / 60, 1)} min d\'audio, en {round((time.time() - start) / 60, 1)} min.')

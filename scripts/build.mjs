@@ -268,6 +268,7 @@ function clean(r, src) {
     radio_en: r.radio_en ? String(r.radio_en).slice(0, 450) : undefined,
     url: src.url,
     search: src.search || undefined,
+    local: src.local || undefined,
     image: src.image,
     source: src.source,
     published: src.published,
@@ -285,19 +286,25 @@ function clean(r, src) {
 async function collect() {
   // Sujets ajoutés à la main par les utilisateurs : une recherche d'actualités chacun.
   const extra = [];
+  const local = [];
   try {
     const res = await fetch('https://clair-profil.alexis-lecussan.workers.dev/topics', { signal: AbortSignal.timeout(10000) });
-    const { topics = [] } = await res.json();
+    const { topics = [], cities = [] } = await res.json();
     for (const q of topics.slice(0, 40)) {
       extra.push({ name: `Recherche – ${q}`, url: `https://news.google.com/rss/search?q=${encodeURIComponent(q)}+when:3d&hl=en-US&gl=US&ceid=US:en` });
     }
-    console.log(`${extra.length} sujets suivis ajoutés aux sources`);
+    // Villes où se trouvent des lecteurs en voyage (déclarées par l'app, gardées 3 jours) : actus locales.
+    for (const c of cities.slice(0, 12)) {
+      if (c?.key && /^https:\/\/news\.google\.com\//.test(c.url || '')) local.push({ name: `Local – ${c.label}`, url: c.url, local: c.key });
+    }
+    console.log(`${extra.length} sujets suivis et ${local.length} ville(s) ajoutés aux sources`);
   } catch (e) { console.log(`Sujets suivis indisponibles : ${e.message}`); }
   // Les articles des recherches personnelles sont marqués « search » : l'app ne les montre
-  // qu'aux personnes qui suivent ce sujet, jamais à tout le monde.
+  // qu'aux personnes qui suivent ce sujet, jamais à tout le monde. Ceux des villes sont marqués « local ».
   const lists = await Promise.all([
     ...SOURCES.map(fetchSource),
     ...extra.map((e) => fetchSource(e).then((l) => l.map((x) => ({ ...x, search: true })))),
+    ...local.map((c) => fetchSource(c).then((l) => l.map((x) => ({ ...x, local: c.local })))),
   ]);
   // On alterne les sources pour qu'aucune ne monopolise le plafond.
   const merged = [];
@@ -344,26 +351,50 @@ async function main() {
   if (process.env.FLASH) return flash();
   const merged = await collect();
 
-  const seen = new Set();
+  // 3 éditions par jour (Asie, Europe, Amérique) : on reprend les notes de l'édition précédente
+  // pour les articles déjà vus, et l'IA ne note que les nouveaux.
+  let prev = null;
+  try { prev = JSON.parse(await fs.readFile(new URL('docs/edition.json', ROOT), 'utf8')); } catch { /* première édition */ }
+  const prevByUrl = new Map((prev?.items || []).map((i) => [i.url, i]));
+  const prevOut = new Set(prev?.scored_out || []); // notés mais écartés (note 0 ou source douteuse)
+
+  const byKey = new Map();
   const items = [];
   for (const it of merged) {
     const key = titleKey(it.title);
-    if (seen.has(key) || seen.has(it.url)) continue;
-    seen.add(key); seen.add(it.url);
-    items.push({ ...it, id: items.length + 1 });
-    if (items.length >= MAX_ITEMS) break;
+    const dup = byKey.get(key) || byKey.get(it.url);
+    if (dup) {
+      // Article aussi publié par une source habituelle : il reste dans l'édition commune (pas « local »).
+      if (dup.local && !it.local) delete dup.local;
+      continue;
+    }
+    if (items.length >= MAX_ITEMS) continue;
+    const x = { ...it, id: items.length + 1 };
+    byKey.set(key, x); byKey.set(it.url, x);
+    items.push(x);
   }
-  console.log(`\n${items.length} articles à noter avec ${MODEL}`);
   if (!items.length) throw new Error('Aucun article récupéré.');
+  const reused = [];
+  const toScore = [];
+  for (const it of items) {
+    const old = prevByUrl.get(it.url);
+    if (old) reused.push({ ...old, id: it.id, search: it.search || undefined, local: it.local || undefined, image: it.image || old.image, published: it.published || old.published });
+    else if (!prevOut.has(it.url)) toScore.push(it);
+  }
+  console.log(`\n${items.length} articles : ${reused.length} déjà notés, ${toScore.length} à noter avec ${MODEL}`);
 
-  const [scored, failures] = await scoreAll(items);
-  if (!scored.length) throw new Error(`Aucun article noté (${failures} lots en échec).`);
+  const [scored, failures] = toScore.length ? await scoreAll(toScore) : [[], 0];
+  const all = [...reused, ...scored];
+  if (!all.length) throw new Error(`Aucun article noté (${failures} lots en échec).`);
 
-  const kept = scored.filter((s) => s.importance > 0 && s.fiable !== false).sort((a, b) => b.importance - a.importance);
-  const edition = { generated_at: new Date().toISOString(), model: [...used].join(', ') || MODEL, count: kept.length, items: kept };
+  const kept = all.filter((s) => s.importance > 0 && s.fiable !== false).sort((a, b) => b.importance - a.importance);
+  const live = new Set(items.map((i) => i.url));
+  const out = [...new Set([...scored.filter((s) => !(s.importance > 0 && s.fiable !== false)).map((s) => s.url), ...[...prevOut].filter((u) => live.has(u))])].slice(-800);
+  const edition = { generated_at: new Date().toISOString(), model: [...used].join(', ') || MODEL, count: kept.length, items: kept, scored_out: out };
   await fs.mkdir(new URL('docs/', ROOT), { recursive: true });
   await fs.writeFile(new URL('docs/edition.json', ROOT), JSON.stringify(edition));
-  console.log(`\nÉdition écrite : ${kept.length} articles (${failures} lots en échec).`);
+  await fs.rm(new URL('docs/flash.json', ROOT), { force: true }); // les flashs repartent de cette édition
+  console.log(`\nÉdition écrite : ${kept.length} articles (${scored.length} nouveaux, ${failures} lots en échec).`);
 }
 
 // ---------- Flashs : les infos importantes parues depuis l'édition du matin ----------

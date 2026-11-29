@@ -1,4 +1,4 @@
-import { THEMES, LEVELS, CATEGORY_LABELS, DEFAULT_SETTINGS, select, followedReason, themeOf, priorityGroups, MAX_PRIORITY, matchGroups, sameStory } from './select.js';
+import { THEMES, LEVELS, CATEGORY_LABELS, DEFAULT_SETTINGS, select, followedReason, themeOf, priorityGroups, MAX_PRIORITY, matchGroups, sameStory, norm } from './select.js';
 import { WORKER_URL } from './config.js';
 import { makeT } from './i18n.js';
 import { initPlayer } from './player.js';
@@ -34,7 +34,8 @@ if (!saved.lang) settings.lang = (navigator.language || '').toLowerCase().starts
 let t = makeT(settings.lang);
 let favs = store.get('favs', []);
 let readLog = store.get('readLog', {}); // { 'AAAA-MM-JJ': [url, …] }
-let edition = null;
+let edition = null;        // l'édition de ta journée (gardée de 5 h à 5 h, heure locale)
+let latestEdition = null;  // la plus récente en ligne (3 par jour : Asie, Europe, Amérique)
 let sel = { essentiel: [], fil: [] };
 let me = store.get('me', null);            // { token, code, name } : identité pour les amis
 let friends = store.get('friends', []);    // [{ code, name }]
@@ -153,7 +154,25 @@ function applyLanguage() {
 }
 
 /* ---------- Petites récompenses : coche, vibration, son, série ---------- */
-const dayKey = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+// Une journée Clair va de 5 h à 5 h, heure locale : une édition finie à 1 h du matin compte pour la veille.
+const DAY_START_H = 5;
+const dayKey = (d = new Date()) => {
+  const x = new Date(d.getTime() - DAY_START_H * 3600e3);
+  return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
+};
+// Début de la journée locale en cours (5 h aujourd'hui, ou hier avant 5 h).
+function dayStart() {
+  const now = new Date();
+  const s = new Date(now);
+  s.setHours(DAY_START_H, 0, 0, 0);
+  if (s > now) s.setDate(s.getDate() - 1);
+  return s.getTime();
+}
+// Fuseau horaire du téléphone chaque jour d'ouverture : un changement de fuseau = jour de voyage.
+let tzByDay = store.get('tzByDay', {});
+tzByDay[dayKey()] = new Date().getTimezoneOffset();
+tzByDay = Object.fromEntries(Object.entries(tzByDay).sort().slice(-60));
+store.set('tzByDay', tzByDay);
 function markRead(item) {
   const k = dayKey();
   const list = readLog[k] || [];
@@ -171,26 +190,54 @@ if (!Array.isArray(doneDays)) {
   doneDays = Object.keys(readLog).filter((k) => k < dayKey() && (readLog[k] || []).length);
   store.set('doneDays', doneDays);
 }
-const isDone = (k) => doneDays.includes(k);
-const dayDoneToday = () => isDone(dayKey());
-// Série en jours, avec un jour de pause gratuit par semaine : un seul jour manqué
-// (entouré de jours lus) ne casse pas la série, au plus une fois tous les 7 jours.
-function streak() {
-  const d = new Date();
-  if (!isDone(dayKey(d))) d.setDate(d.getDate() - 1); // la journée n'est pas finie
+let repairedDays = store.get('repairedDays', []); // jours rendus par « Réparer ma série »
+const isDone = (k) => doneDays.includes(k) || repairedDays.includes(k);
+const dayDoneToday = () => doneDays.includes(dayKey());
+const shiftDay = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
+// Jour de voyage : le fuseau du téléphone n'est pas le même avant et après (ou ce jour-là).
+function travelDay(d) {
+  const tz = [-1, 0, 1].map((n) => tzByDay[dayKey(shiftDay(d, n))]).filter((x) => x !== undefined);
+  return new Set(tz).size > 1;
+}
+// Série en jours. Un jour manqué (entouré de jours lus) ne la casse pas : jour de voyage toujours,
+// sinon un jour de pause au plus tous les 7 jours. Renvoie aussi le jour qui l'a interrompue.
+function streakInfo() {
+  let d = new Date();
+  if (!isDone(dayKey(d))) d = shiftDay(d, -1); // la journée n'est pas finie
   let n = 0;
   let sinceGrace = 99;
   for (let guard = 0; guard < 1000; guard++) {
     if (isDone(dayKey(d))) { n++; sinceGrace++; }
     else {
-      const prev = new Date(d);
-      prev.setDate(prev.getDate() - 1);
-      if (sinceGrace >= 6 && isDone(dayKey(prev))) sinceGrace = 0; // jour de pause
-      else break;
+      const prevDone = isDone(dayKey(shiftDay(d, -1)));
+      if (prevDone && travelDay(d)) { /* jour de voyage offert */ }
+      else if (prevDone && sinceGrace >= 6) sinceGrace = 0; // jour de pause
+      else return { n, broke: prevDone ? dayKey(d) : null, brokeAt: d };
     }
-    d.setDate(d.getDate() - 1);
+    d = shiftDay(d, -1);
   }
-  return n;
+  return { n, broke: null };
+}
+const streak = () => streakInfo().n;
+// « Réparer ma série » : une fois par mois, rend le jour manqué qui vient de casser la série (dans les 8 derniers jours).
+function canRepair() {
+  const last = store.get('repairAt', 0);
+  if (Date.now() - last < 30 * 864e5) return null;
+  const { n, broke, brokeAt } = streakInfo();
+  if (!broke || !n || Date.now() - brokeAt.getTime() > 8 * 864e5) return null;
+  return broke;
+}
+function repairStreak() {
+  const day = canRepair();
+  if (!day) return;
+  repairedDays = [...repairedDays, day].slice(-24);
+  store.set('repairedDays', repairedDays);
+  store.set('repairAt', Date.now());
+  const n = streak();
+  toast(t('repaired', n));
+  haptic(2);
+  syncProgress({ streak: n });
+  refreshEndStats();
 }
 const MILESTONES = [3, 7, 14, 30, 50, 100, 150, 200, 250, 300, 365];
 const isMilestone = (n) => MILESTONES.includes(n) || (n > 365 && n % 100 === 0);
@@ -454,10 +501,11 @@ function reasonText(item) {
   }
   return item.importance >= 8 && item.tone !== 'positive' ? t('info_major') : catLabel(item.category);
 }
-function essCard(item, i, flashLabel = '') {
+// special : { cls, chip, label } pour les flashs et les actus locales.
+function essCard(item, i, special = null) {
   const fav = isFav(item.url);
-  return `<a class="card${flashLabel ? ' flash-card' : ''}" href="${esc(readUrl(item))}" target="_blank" rel="noopener">
-    <div class="chips">${flashLabel ? `<span class="chip flash-chip">⚡ ${esc(flashTime(item))}</span><span class="reason">${esc(flashLabel)}</span>` : `${chipFor(item)}<span class="reason">${esc(reasonText(item))}</span>`}
+  return `<a class="card${special ? ` ${special.cls}` : ''}" href="${esc(readUrl(item))}" target="_blank" rel="noopener">
+    <div class="chips">${special ? `<span class="chip ${special.cls}-chip">${esc(special.chip)}</span><span class="reason">${esc(special.label)}</span>` : `${chipFor(item)}<span class="reason">${esc(reasonText(item))}</span>`}
       <span class="ess-acts">
         <span role="button" tabindex="0" class="ess-act" data-ess-send="${i}" aria-label="${esc(t('a_send'))}">${ICONS.send}</span>
         <span role="button" tabindex="0" class="ess-act${fav ? ' on' : ''}" data-ess-fav="${i}" aria-label="${esc(t('a_save'))}" aria-pressed="${fav}">${ICONS.heart}</span>
@@ -476,11 +524,20 @@ let flashData = null;
 let flashSel = [];
 function computeFlash() {
   flashSel = [];
-  if (!flashData || !edition || flashData.since !== edition.generated_at) return;
+  if (!edition) return;
+  // Candidats : les flashs, et les articles d'une édition plus récente que la tienne (autre fuseau horaire).
+  const since = Date.parse(edition.generated_at) - 3600e3;
+  const pool = new Map();
+  for (const it of [...(flashData?.items || []), ...(latestEdition && latestEdition.generated_at !== edition.generated_at ? latestEdition.items || [] : [])]) {
+    if (it.local || pool.has(it.url)) continue;
+    if (it.published && Date.parse(it.published) < since) continue; // déjà paru avant ton édition
+    pool.set(it.url, it);
+  }
+  if (!pool.size) return;
   const prios = priorityGroups(settings);
   const inEdition = (x) => (edition.items || []).some((e) => e.url === x.url || sameStory(e, x));
   const out = [];
-  for (const it of flashData.items || []) {
+  for (const it of pool.values()) {
     if (it.fait_divers || inEdition(it)) continue;
     const p = matchGroups(it, prios)[0];
     const avoided = matchGroups(it, settings.avoid, true).length > 0;
@@ -499,8 +556,64 @@ function renderFlash() {
   if (!el) return;
   computeFlash();
   el.innerHTML = flashSel.length ? `<h3 class="flash-title">${esc(t('fl_title'))}</h3>
-    <div class="list" style="padding:0">${flashSel.map((x, k) => essCard(x.item, `f${k}`, x.label)).join('')}</div>` : '';
+    <div class="list" style="padding:0">${flashSel.map((x, k) => essCard(x.item, `f${k}`, { cls: 'flash-card', chip: `⚡ ${flashTime(x.item)}`, label: x.label })).join('')}</div>` : '';
 }
+/* ---------- Actus locales en voyage ---------- */
+// Le relais donne la ville approximative de la connexion (sans permission de localisation) et l'ajoute
+// aux recherches de l'édition pendant 3 jours. Pas de carte si cette ville ou ce pays fait partie de tes lieux.
+let here = store.get('here', null); // { key, city, country, at }
+let localSel = [];
+const regionName = (cc, lang) => { try { return new Intl.DisplayNames([lang], { type: 'region' }).of(cc); } catch { return cc; } };
+function hereLabel() {
+  if (!here?.city) return '';
+  const en = regionName(here.country, 'en');
+  return norm(here.city) === norm(en) ? regionName(here.country, settings.lang) : here.city; // « Singapore » → « Singapour »
+}
+function atHome() {
+  if (!here?.city) return true;
+  const names = [here.city, regionName(here.country, 'fr'), regionName(here.country, 'en')].map(norm);
+  return (settings.places || []).some((p) => [p, PL(p)].map(norm).some((x) => names.includes(x)));
+}
+async function locate() {
+  if (!WORKER_URL || !navigator.onLine) return;
+  if (here?.at && Date.now() - here.at < 3 * 3600e3 && here.tz === new Date().getTimezoneOffset()) return;
+  try {
+    const res = await fetch(`${PUSH_BASE}/where?register=${settings.localNews && !atHome() ? 1 : 0}`, { signal: AbortSignal.timeout(8000) });
+    if (!res.ok) return;
+    const w = await res.json();
+    here = { key: w.key || null, city: w.city || null, country: w.country || null, at: Date.now(), tz: new Date().getTimezoneOffset() };
+    // Pas encore enregistrée (on ne savait pas si c'était chez toi) : on la déclare maintenant.
+    if (settings.localNews && here.key && !atHome()) fetch(`${PUSH_BASE}/where?register=1`).catch(() => {});
+    store.set('here', here);
+    renderLocal();
+  } catch { /* plus tard */ }
+}
+function computeLocal() {
+  localSel = [];
+  if (!settings.localNews || !here?.key || atHome() || !edition) return;
+  const shown = [...sel.essentiel, ...sel.fil];
+  const seen = new Set();
+  const cand = [];
+  for (const it of [...(edition.items || []), ...(latestEdition?.items || [])]) {
+    if (it.local !== here.key || seen.has(it.url)) continue;
+    seen.add(it.url);
+    if (it.fait_divers || it.fiable === false || it.importance < 3) continue;
+    if (it.tone === 'negative' && it.importance < 6) continue;
+    if (shown.some((x) => x.url === it.url || sameStory(x, it))) continue;
+    cand.push(it);
+  }
+  cand.sort((a, b) => (b.importance + (b.tone === 'positive' ? 1 : 0)) - (a.importance + (a.tone === 'positive' ? 1 : 0)));
+  localSel = cand.filter((x, k) => !cand.slice(0, k).some((y) => sameStory(x, y))).slice(0, 2);
+}
+function renderLocal() {
+  const el = $('#ess-local');
+  if (!el) return;
+  computeLocal();
+  const city = hereLabel();
+  el.innerHTML = localSel.length ? `<h3 class="local-title">${esc(t('local_title', city))}</h3>
+    <div class="list" style="padding:0">${localSel.map((it, k) => essCard(it, `l${k}`, { cls: 'local-card', chip: `📍 ${city}`, label: catLabel(it.category) })).join('')}</div>` : '';
+}
+
 async function loadFlash() {
   try {
     const res = await fetch(`flash.json?t=${Date.now()}`, { cache: 'no-store' });
@@ -523,6 +636,7 @@ function renderEssentiel() {
   $('#ess-stale').innerHTML = !navigator.onLine ? `<div class="stale offline">${esc(t('offline_banner', date.toLowerCase()))}</div>`
     : ageH > 30 ? `<div class="stale">${esc(t('stale'))}</div>` : '';
   renderFlash();
+  renderLocal();
   $('#ess-list').innerHTML = sel.essentiel.map((it, i) => essCard(it, i)).join('') || `<div class="empty">${esc(t('ess_empty'))}</div>`;
   $('#go-fil').innerHTML = `${esc(t('go_fil', sel.fil.length))} ${ICONS.arrow}`;
   renderListenButton();
@@ -575,6 +689,7 @@ function endSlide() {
       <div class="stat"><b id="read-count">${readToday()}</b><span>${esc(t('st_read'))}</span></div>
     </div>
     ${n ? `<div class="note streak">${ICONS.flame}<span id="streak-text">${esc(t('streak', n))}<br><small>${esc(t('streak_pause'))}</small></span></div>` : ''}
+    ${canRepair() ? `<button type="button" class="outline-btn repair" data-act="repair">🩹 ${esc(t('repair_btn'))}</button>` : ''}
     <div class="note">${ICONS.bell}<span>${t('next_ed')}</span></div>
     ${pushState() === 'available' ? `<button type="button" class="cta" data-act="push" style="margin:0;width:100%">${esc(t('push_cta'))}</button>` : ''}
     <button type="button" class="outline-btn" data-act="favs">${esc(t('see_favs', favs.length))}</button>
@@ -648,7 +763,9 @@ document.addEventListener('click', (e) => {
   e.preventDefault();
   e.stopPropagation();
   const key = String(b.dataset.essFav ?? b.dataset.essSend);
-  const item = key.startsWith('f') ? flashSel[Number(key.slice(1))]?.item : sel.essentiel[Number(key)];
+  const item = key.startsWith('f') ? flashSel[Number(key.slice(1))]?.item
+    : key.startsWith('l') ? localSel[Number(key.slice(1))]
+    : sel.essentiel[Number(key)];
   if (!item) return;
   if (b.dataset.essFav !== undefined) toggleFav(item, b);
   else openSendSheet(item);
@@ -660,6 +777,7 @@ feedEl.addEventListener('click', async (e) => {
   const item = sel.fil[Number(btn.dataset.i)];
   const act = btn.dataset.act;
   if (act === 'favs') return show('favoris');
+  if (act === 'repair') return repairStreak();
   if (act === 'push') return togglePush(btn, refreshEndStats);
   if (!item) return;
   if (act === 'send') return openSendSheet(item);
@@ -795,6 +913,10 @@ function renderSettings() {
       <h2>${esc(t('g_places'))}</h2>
       <p class="hint">${esc(t('places_hint'))}</p>
       <div class="tags">${settings.places.map((p, k) => `<span class="tag">${esc(PL(p))}<button type="button" data-rm-place="${k}" aria-label="${esc(t('remove', PL(p)))}">×</button></span>`).join('')}</div>
+      <div class="count-row" style="padding:4px 0 12px;border:0">
+        <div><div style="font-weight:700">${esc(t('local_toggle'))}</div><div class="small">${esc(here?.city ? t('local_sub_here', hereLabel()) : t('local_sub'))}</div></div>
+        <button type="button" class="toggle" data-local-news aria-pressed="${!!settings.localNews}">${esc(settings.localNews ? t('eve_on') : t('eve_off'))}</button>
+      </div>
       <form class="add-row" id="add-place">
         <label class="hidden" for="place-input">${esc(t('add_place_label'))}</label>
         <input id="place-input" placeholder="${esc(t('add_place_ph'))}" autocomplete="off">
@@ -842,6 +964,14 @@ $('#settings').addEventListener('click', (e) => {
   if (b.hasAttribute('data-edit-profile')) return show('profil');
   if (b.dataset.topicKind) { topicKind = b.dataset.topicKind; document.querySelectorAll('[data-topic-kind]').forEach((x) => x.setAttribute('aria-pressed', String(x === b))); return; }
   if (b.hasAttribute('data-push')) return togglePush(b, renderSettings);
+  if (b.hasAttribute('data-local-news')) {
+    settings.localNews = !settings.localNews;
+    saveSettings();
+    if (here) here.at = 0; // redemander la ville (et l'enregistrer si besoin)
+    locate();
+    renderLocal();
+    return renderSettings();
+  }
   if (b.hasAttribute('data-flash-alert')) {
     settings.flashAlert = !settings.flashAlert;
     if (settings.flashAlert && !priorityGroups(settings).length) toast(t('eve_no_prio'));
@@ -1469,15 +1599,41 @@ const player = initPlayer({
 $('#listen-btn').addEventListener('click', () => { if (player.isActive()) player.toggle(); else player.start(); });
 
 /* ---------- Démarrage ---------- */
-async function load() {
+// Une seule édition par journée locale : la plus récente au moment où ta journée commence (5 h),
+// gardée jusqu'au lendemain 5 h, même si une édition plus récente sort pour un autre fuseau horaire.
+const LOCK_CACHE = 'clair-edition-lock';
+async function readLocked(gen) {
   try {
-    const res = await fetch(`edition.json?t=${Date.now()}`, { cache: 'no-store' });
-    if (!res.ok) throw new Error(res.status);
-    edition = await res.json();
+    const r = await (await caches.open(LOCK_CACHE)).match('locked');
+    const e = r && (await r.json());
+    return e?.generated_at === gen ? e : null;
+  } catch { return null; }
+}
+async function lockEdition(e) {
+  store.set('lock', { day: dayKey(), gen: e.generated_at });
+  try { await (await caches.open(LOCK_CACHE)).put('locked', new Response(JSON.stringify(e), { headers: { 'Content-Type': 'application/json' } })); } catch { /* */ }
+}
+async function load(forceLatest = false) {
+  try {
+    let latest = null;
+    try {
+      const res = await fetch(`edition.json?t=${Date.now()}`, { cache: 'no-store' });
+      if (res.ok) latest = await res.json();
+    } catch { /* hors ligne */ }
+    const lock = store.get('lock', null);
+    const locked = !forceLatest && lock?.day === dayKey() ? await readLocked(lock.gen) : null;
+    let use = locked || latest;
+    // Ton édition date d'avant ta journée et tu n'as encore rien lu : on passe à la plus récente.
+    if (locked && latest && latest.generated_at > locked.generated_at && Date.parse(locked.generated_at) < dayStart() && !(readLog[dayKey()] || []).length) use = latest;
+    if (!use) throw new Error('pas d\u2019édition');
+    if (use !== locked) await lockEdition(use);
+    edition = use;
+    latestEdition = latest || use;
     computeSel();
     renderEssentiel();
     renderFeed();
     loadFlash();
+    locate();
     setTimeout(() => precacheEdition(false), 1500); // garde les photos du jour pour le hors-ligne
     setTimeout(pruneArticles, 2000);
     setTimeout(() => player.precache(), 4000); // résumés audio du jour, pour l'écoute hors ligne
@@ -1495,18 +1651,26 @@ async function checkNewEdition() {
   if (Date.now() - lastEditionCheck < 60e3) return;
   lastEditionCheck = Date.now();
   loadFlash();
+  locate();
   try {
     const res = await fetch(`edition.json?t=${Date.now()}`, { cache: 'no-store' });
     if (!res.ok) return;
     const next = await res.json();
-    if (!next.generated_at || next.generated_at === edition.generated_at || document.querySelector('.new-edition')) return;
+    if (!next.generated_at) return;
+    latestEdition = next;
+    // Une nouvelle journée a commencé, ou ton édition date d'avant ta journée : bandeau « Nouvelle édition ».
+    // Sinon (édition d'un autre fuseau, plus récente), ses infos importantes passent dans les flashs.
+    const newDay = store.get('lock', {})?.day !== dayKey();
+    const stale = Date.parse(edition.generated_at) < dayStart();
+    if (next.generated_at === edition.generated_at || !(newDay || stale)) { renderFlash(); renderLocal(); return; }
+    if (document.querySelector('.new-edition')) return;
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'new-edition';
     b.innerHTML = `☀️ ${esc(t('new_edition'))} <strong>${esc(t('new_edition_btn'))}</strong>`;
     b.addEventListener('click', async () => {
       b.remove();
-      await load();
+      await load(true);
       show('essentiel');
       window.scrollTo(0, 0);
     });
@@ -1519,7 +1683,7 @@ setInterval(checkNewEdition, 15 * 60e3);
 applyLanguage();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 $('#ess-sub').textContent = t('loading');
-load().then(refreshInbox).then(refreshLikes);
+load().then(refreshInbox).then(refreshLikes).then(() => setTimeout(checkNewEdition, 1500));
 // Une fois par jour : l'app a été ouverte, donc le rappel du soir n'est pas ignoré.
 if (store.get('seenDay', '') !== dayKey()) { store.set('seenDay', dayKey()); setTimeout(() => syncProgress({}), 3000); }
 setTimeout(() => syncPushLang(false), 3500); // fuseau horaire ou réglages changés depuis le dernier envoi

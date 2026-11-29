@@ -1,17 +1,18 @@
 name: Édition du jour
 
-# - Chaque matin (et sur « Run workflow ») : nouvelle édition triée par l'IA, publiée tout de suite,
-#   puis le journal audio (voix Kokoro, FR et EN en parallèle), publié dès qu'il est prêt.
+# - 3 fois par jour, lancée par le relais Cloudflare (prête vers 5 h 30 en Asie, en Europe et en Amérique) :
+#   nouvelle édition (l'IA ne note que les nouveaux articles), puis le journal audio (FR et EN en parallèle).
+#   L'app garde une seule édition par jour local.
 # - À chaque modification du code de l'app : l'app est republiée en ~1 min avec l'édition et l'audio
 #   déjà en ligne, sans tout recalculer.
 
 on:
   schedule:
-    # GitHub peut retarder (voire sauter) les tâches planifiées, surtout à l'heure pile :
-    # plusieurs essais à des minutes « creuses » ; ceux qui arrivent après une édition déjà faite s'arrêtent tout seuls.
-    - cron: '23 3 * * *'   # 4 h 23 à Paris (hiver)
-    - cron: '41 4 * * *'
-    - cron: '13 6 * * *'
+    # Secours si le relais ne lance pas l'édition (GitHub peut retarder ou sauter ces tâches) ;
+    # celles qui arrivent après une édition récente s'arrêtent tout seules.
+    - cron: '41 21 * * *'  # Asie
+    - cron: '41 4 * * *'   # Europe
+    - cron: '41 11 * * *'  # Amérique
   workflow_dispatch:
     inputs:
       mode:
@@ -127,7 +128,7 @@ jobs:
           GEN=$(curl -sS "$SITE/edition.json?t=$(date +%s)" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("generated_at",""))' 2>/dev/null || true)
           AGE=$(python3 -c "import datetime as d;g='$GEN';print(int((d.datetime.now(d.timezone.utc)-d.datetime.fromisoformat(g.replace('Z','+00:00'))).total_seconds()//3600) if g else 99)")
           echo "Édition en ligne : $GEN (il y a $AGE h)"
-          if [ "$AGE" -lt 6 ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; echo "Déjà faite ce matin : rien à faire."; else echo "skip=false" >> "$GITHUB_OUTPUT"; fi
+          if [ "$AGE" -lt 5 ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; echo "Édition récente : rien à faire."; else echo "skip=false" >> "$GITHUB_OUTPUT"; fi
 
   edition:
     needs: check
@@ -142,6 +143,8 @@ jobs:
         with:
           node-version: 20
       - run: npm install --no-audit --no-fund
+      - name: Reprendre l'édition en ligne (pour ne noter que les nouveaux articles)
+        run: node scripts/fetch-live.mjs --json-only
       - name: Récupérer et trier les actus
         run: node scripts/build.mjs
         env:
@@ -201,6 +204,8 @@ jobs:
           mkdir -p kokoro
           [ -f kokoro/kokoro.onnx ] || curl -sSL -o kokoro/kokoro.onnx https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.int8.onnx
           [ -f kokoro/voices.bin ] || curl -sSL -o kokoro/voices.bin https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin
+      - name: Reprendre le journal audio en ligne (les articles déjà enregistrés ne sont pas refaits)
+        run: node scripts/fetch-live.mjs --audio-only --lang=${{ matrix.lang }}
       - name: Enregistrer le journal audio
         run: python3 scripts/audio.py ${{ matrix.lang }} docs/edition.json docs/audio
         env:

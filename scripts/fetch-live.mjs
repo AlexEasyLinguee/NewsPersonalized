@@ -24,7 +24,8 @@ if (!audioOnly) {
   }
 }
 
-for (const lang of jsonOnly ? [] : ['fr', 'en']) {
+const onlyLang = (process.argv.find((a) => a.startsWith('--lang=')) || '').slice(7);
+for (const lang of jsonOnly ? [] : onlyLang ? [onlyLang] : ['fr', 'en']) {
   let manifest;
   try { manifest = await (await get(`audio/${lang}.json`)).json(); } catch { console.log(`– pas d'audio ${lang}`); continue; }
   await fs.mkdir(`docs/audio/${lang}`, { recursive: true });

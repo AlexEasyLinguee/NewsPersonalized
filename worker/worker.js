@@ -157,12 +157,13 @@ async function kickEdition(env) {
   try {
     const res = await fetch(`${EDITION_URL}?t=${Date.now()}`, { cf: { cacheTtl: 0 } });
     const generated = res.ok ? Date.parse((await res.json()).generated_at) : 0;
-    if (generated && Date.now() - generated < 10 * 3600e3) return; // déjà faite ce matin
+    if (generated && Date.now() - generated < 5 * 3600e3) return; // déjà faite pour ce créneau
   } catch { /* on lance quand même */ }
   await dispatch(env, { ref: 'main' }, 'kick:last');
 }
 // Flashs : à 10 h, 13 h, 16 h et 19 h (heure de Paris en hiver), les infos importantes parues depuis le matin.
-const FLASH_HOURS_UTC = [9, 12, 15, 18];
+const FLASH_HOURS_UTC = [9, 15, 18];
+const EDITION_HOURS_UTC = [21, 22, 4, 5, 11, 12];
 async function kickFlash(env) {
   if (!env.GH_DISPATCH_TOKEN) return;
   await dispatch(env, { ref: 'main', inputs: { mode: 'flash' } }, 'kick:flash');
@@ -297,11 +298,12 @@ async function notifyEvening(env) {
   const generated = Date.parse(edition.generated_at);
   if (!generated || Date.now() - generated > 26 * 3600e3) return; // pas d'édition récente : pas de rappel
   const now = Date.now();
-  // La prochaine édition sort vers 6 h UTC.
-  const next = new Date(now);
-  next.setUTCHours(6, 0, 0, 0);
-  if (next.getTime() <= now) next.setUTCDate(next.getUTCDate() + 1);
-  const hoursLeft = Math.max(1, Math.round((next.getTime() - now) / 3600e3));
+  // L'édition se renouvelle vers 5 h 30, heure locale de chacun.
+  const hoursUntilLocalMorning = (local) => {
+    const d = new Date(local);
+    const next = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 5, 30);
+    return Math.max(1, Math.round(((next > local ? next : next + 864e5) - local) / 3600e3));
+  };
   const vapid = await getVapid(env);
   let cursor;
   do {
@@ -323,7 +325,7 @@ async function notifyEvening(env) {
       let body = total ? tx.hits(total, list) : tx.plain;
       if (rec.done === yesterday && rec.streak >= 2) body += tx.streak(rec.streak);
       try {
-        const status = await sendPush(rec.sub, { title: tx.title(hoursLeft), body, url: APP_URL }, vapid, PUSH_SUBJECT);
+        const status = await sendPush(rec.sub, { title: tx.title(hoursUntilLocalMorning(local)), body, url: APP_URL }, vapid, PUSH_SUBJECT);
         if (status === 404 || status === 410) { await env.CLAIR.delete(k.name); continue; }
         rec.lastEvening = today;
         rec.ignored = (rec.ignored || 0) + 1;
@@ -335,15 +337,16 @@ async function notifyEvening(env) {
 }
 
 // Envoie la notification du matin si une nouvelle édition est sortie depuis le dernier envoi.
+// Chaque heure (minute 37) : « Ton édition est prête » à ceux pour qui il est 6 h 37, heure locale,
+// si une édition récente est en ligne. Une fois par jour local.
 async function notifyMorning(env) {
   const res = await fetch(`${EDITION_URL}?t=${Date.now()}`, { cf: { cacheTtl: 0 } });
   if (!res.ok) return;
   const edition = await res.json();
   const generated = Date.parse(edition.generated_at);
-  if (!generated || Date.now() - generated > 8 * 3600e3) return; // édition trop ancienne
-  if (Number(await env.CLAIR.get('last_notified')) >= generated) return; // déjà envoyée
-  await env.CLAIR.put('last_notified', String(generated));
-  const vapid = await getVapid(env);
+  if (!generated || Date.now() - generated > 9 * 3600e3) return; // pas d'édition fraîche
+  const now = Date.now();
+  let vapid = null;
   const messages = { fr: morningMessage(edition, 'fr'), en: morningMessage(edition, 'en') };
   let cursor;
   do {
@@ -351,13 +354,56 @@ async function notifyMorning(env) {
     for (const k of page.keys) {
       const rec = await env.CLAIR.get(k.name, 'json');
       if (!rec) continue;
+      const local = now + (rec.tz ?? 60) * 60e3;
+      const today = localDay(local);
+      if (new Date(local).getUTCHours() !== 6 || rec.lastMorning === today) continue;
+      vapid ||= await getVapid(env);
       try {
         const status = await sendPush(rec.sub, messages[rec.lang] || messages.fr, vapid, PUSH_SUBJECT);
-        if (status === 404 || status === 410) await env.CLAIR.delete(k.name); // abonnement expiré
+        if (status === 404 || status === 410) { await env.CLAIR.delete(k.name); continue; } // abonnement expiré
+        rec.lastMorning = today;
+        await env.CLAIR.put(k.name, JSON.stringify(rec));
       } catch { /* on passe au suivant */ }
     }
     cursor = page.list_complete ? undefined : page.cursor;
   } while (cursor);
+}
+
+/* ---------- Ville du lecteur (actus locales en voyage) ---------- */
+// Édition Google Actualités par pays : langue et pays de la recherche.
+const GNEWS = {
+  SG: ['en-SG', 'SG', 'SG:en'], US: ['en-US', 'US', 'US:en'], GB: ['en-GB', 'GB', 'GB:en'], AU: ['en-AU', 'AU', 'AU:en'],
+  CA: ['en-CA', 'CA', 'CA:en'], IN: ['en-IN', 'IN', 'IN:en'], NZ: ['en-NZ', 'NZ', 'NZ:en'], IE: ['en-IE', 'IE', 'IE:en'],
+  FR: ['fr', 'FR', 'FR:fr'], BE: ['fr', 'BE', 'BE:fr'], CH: ['fr', 'CH', 'CH:fr'], ID: ['id', 'ID', 'ID:id'],
+  JP: ['ja', 'JP', 'JP:ja'], DE: ['de', 'DE', 'DE:de'], ES: ['es', 'ES', 'ES:es'], IT: ['it', 'IT', 'IT:it'],
+  PT: ['pt-PT', 'PT', 'PT:pt-150'], BR: ['pt-BR', 'BR', 'BR:pt-419'], MX: ['es-419', 'MX', 'MX:es-419'],
+  AE: ['en', 'AE', 'AE:en'], HK: ['en-HK', 'HK', 'HK:en'], MY: ['en-MY', 'MY', 'MY:en'], PH: ['en-PH', 'PH', 'PH:en'],
+  ZA: ['en-ZA', 'ZA', 'ZA:en'], TH: ['th', 'TH', 'TH:th'], NL: ['nl', 'NL', 'NL:nl'],
+};
+const slug = (x) => String(x || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40);
+async function handleWhere(request, env, origin) {
+  const cf = request.cf || {};
+  const cc = String(cf.country || '').toUpperCase().slice(0, 2);
+  const city = String(cf.city || cf.region || '').slice(0, 60);
+  const out = { city: city || null, region: cf.region || null, country: cc || null };
+  if (city && cc) out.key = `${cc}:${slug(city)}`;
+  if (new URL(request.url).searchParams.get('register') === '1' && out.key && env.CLAIR) {
+    const [hl, gl, ceid] = GNEWS[cc] || ['en-US', 'US', 'US:en'];
+    const q = GNEWS[cc] ? `"${city}"` : `"${city}" ${cc}`;
+    const url = `https://news.google.com/rss/search?q=${encodeURIComponent(q)}+when:2d&hl=${hl}&gl=${gl}&ceid=${ceid}`;
+    await env.CLAIR.put(`city:${out.key}`, JSON.stringify({ key: out.key, label: city, cc, url }), { expirationTtl: 3 * 86400 });
+  }
+  return json(out, 200, origin);
+}
+async function listCities(env) {
+  const out = [];
+  let cursor;
+  do {
+    const page = await env.CLAIR.list({ prefix: 'city:', cursor });
+    for (const k of page.keys) { const v = await env.CLAIR.get(k.name, 'json'); if (v?.url) out.push({ key: v.key, label: v.label, url: v.url }); }
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor && out.length < 50);
+  return out;
 }
 
 async function handlePush(path, request, env, origin) {
@@ -498,7 +544,7 @@ export default {
     const origin = request.headers.get('Origin') || '';
     // Liste des sujets suivis (anonyme), lue par la tâche du matin sur GitHub.
     if (request.method === 'GET' && new URL(request.url).pathname === '/topics' && env.CLAIR) {
-      return new Response(JSON.stringify({ topics: await listTopics(env) }), { headers: { 'Content-Type': 'application/json' } });
+      return new Response(JSON.stringify({ topics: await listTopics(env), cities: await listCities(env) }), { headers: { 'Content-Type': 'application/json' } });
     }
     // État du réveil du matin (heure et code de la dernière tentative, sans données personnelles).
     if (request.method === 'GET' && new URL(request.url).pathname === '/health' && env.CLAIR) {
@@ -508,6 +554,7 @@ export default {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors(origin) });
     const path = new URL(request.url).pathname.replace(/\/+$/, '') || '/';
     if (path.startsWith('/push/')) return handlePush(path, request, env, origin);
+    if (path === '/where') return handleWhere(request, env, origin);
     if (path === '/topic' && request.method === 'POST') return handleTopic(request, env, origin);
     if (path === '/speak') {
       // Lecture à voix haute d'un morceau d'article (voix MeloTTS de Cloudflare Workers AI).
@@ -578,14 +625,16 @@ export default {
       const now = new Date();
       const h = now.getUTCHours();
       if (now.getUTCMinutes() < 30) {
-        // 4 h 07 UTC (5 h 07 à Paris l'hiver) : on lance l'édition du jour ; 5 h 07 : nouvel essai si elle n'est pas sortie.
-        if (h === 4 || h === 5) ctx.waitUntil(kickEdition(env));
+        // 3 éditions par jour, prêtes vers 5 h 30 en Asie (21 h 07 UTC), en Europe (4 h 07) et en Amérique (11 h 07),
+        // avec un nouvel essai une heure plus tard si elle n'est pas sortie.
+        if (EDITION_HOURS_UTC.includes(h)) ctx.waitUntil(kickEdition(env));
         if (FLASH_HOURS_UTC.includes(h)) ctx.waitUntil(kickFlash(env));
         if (env.CLAIR) ctx.waitUntil(notifyEvening(env));
       } else if (env.CLAIR) {
         // Une demi-heure plus tard, les flashs sont en ligne : alerte à ceux qui l'ont demandée.
         ctx.waitUntil(notifyFlash(env));
+        ctx.waitUntil(notifyMorning(env));
       }
-    } else if (env.CLAIR) ctx.waitUntil(notifyMorning(env));
+    }
   },
 };

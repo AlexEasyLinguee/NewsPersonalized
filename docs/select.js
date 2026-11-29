@@ -61,6 +61,7 @@ export const DEFAULT_SETTINGS = {
   sound: true,
   audioFull: true,  // écouter l'article complet quand on a du réseau
   haptics: true,
+  localNews: true,  // actus locales quand tu voyages
   eveningOn: false, // rappel du soir : désactivé par défaut
   eveningHour: 20,
 };
@@ -162,7 +163,9 @@ export function select(edition, s) {
   const prios = priorityGroups(s);
   // Articles venus de la recherche d'un sujet ajouté par quelqu'un : seulement pour ceux qui le suivent.
   const mine = [...(s.interests || []), ...(s.keep_informed || [])];
-  const forMe = (i) => !i.search || matchGroups(i, mine, true).length > 0;
+  // Articles trouvés seulement par la recherche d'une ville (lecteurs en voyage) : jamais dans le fil commun,
+  // ils ne s'affichent que dans « 📍 À … » pour ceux qui sont dans cette ville.
+  const forMe = (i) => !i.local && (!i.search || matchGroups(i, mine, true).length > 0);
   const items = dedupe((edition.items || []).filter((i) => !i.fait_divers && !avoided(i) && forMe(i)));
   const threshold = s.level === 'full' ? 6 : 8;
 
