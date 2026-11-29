@@ -63,8 +63,11 @@ export async function handleFriends(path, body, env, ctx, { vapidOf, subject, ap
   const KV = env.CLAIR;
   const getUser = async (token) => (token && /^[0-9a-f]{32}$/.test(token) ? KV.get(`user:${token}`, 'json') : null);
   const putUser = (token, u) => KV.put(`user:${token}`, JSON.stringify(u));
-  const friendView = async (tokens) => (await Promise.all(tokens.map((t) => KV.get(`user:${t}`, 'json'))))
-    .filter(Boolean).map((f) => ({ code: f.code, name: f.name }));
+  // notif : cet ami a activé les notifications (il sera prévenu quand on lui envoie un article).
+  const friendView = async (tokens) => (await Promise.all(tokens.map(async (t) => {
+    const f = await KV.get(`user:${t}`, 'json');
+    return f && { code: f.code, name: f.name, notif: !!(f.push && (await KV.get(f.push))) };
+  }))).filter(Boolean);
 
   if (path === '/me/register') {
     const name = cleanName(body.name);
@@ -121,6 +124,7 @@ export async function handleFriends(path, body, env, ctx, { vapidOf, subject, ap
     const note = str(body.note, 280) || '';
     const codes = [...new Set((Array.isArray(body.to) ? body.to : []).map(cleanCode).filter(Boolean))].slice(0, 20);
     let sent = 0;
+    const quiet = []; // amis qui ne seront pas prévenus (notifications désactivées)
     for (const code of codes) {
       const other = await KV.get(`code:${code}`);
       if (!other || !me.friends.includes(other)) continue; // on ne partage qu'avec ses amis
@@ -128,6 +132,7 @@ export async function handleFriends(path, body, env, ctx, { vapidOf, subject, ap
       await KV.put(key, JSON.stringify({ from: me.name, fromCode: me.code, note, item, at: new Date().toISOString() }), { expirationTtl: INBOX_TTL });
       sent++;
       const them = await getUser(other);
+      if (!them?.push || !(await KV.get(them.push))) quiet.push(them?.name);
       if (them?.push) {
         ctx.waitUntil((async () => {
           const rec = await KV.get(them.push, 'json');
@@ -135,11 +140,11 @@ export async function handleFriends(path, body, env, ctx, { vapidOf, subject, ap
           const lang = them.lang === 'en' ? 'en' : 'fr';
           const title = (lang === 'en' && item.title_en) || item.title;
           const status = await sendPush(rec.sub, { title: PUSH_SHARE[lang](me.name), body: note ? `« ${note} » — ${title}` : title, url: `${appUrl}#recus` }, await vapidOf(env), subject).catch(() => 0);
-          if (status === 404 || status === 410) await KV.delete(them.push);
+          if (status === 404 || status === 410) { await KV.delete(them.push); delete them.push; await putUser(other, them); }
         })());
       }
     }
-    return [200, { sent }];
+    return [200, { sent, quiet: quiet.filter(Boolean) }];
   }
 
   // ----- Favoris montrés aux amis -----

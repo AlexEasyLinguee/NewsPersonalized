@@ -2,7 +2,7 @@
 // - L'app et l'édition : réseau d'abord (toujours la dernière version), copie de secours pour le hors-ligne.
 // - Les photos : gardées en cache pour être visibles sans réseau.
 
-const SHELL = 'clair-shell-v11';
+const SHELL = 'clair-shell-v12';
 const IMG = 'clair-img-v1';
 const SHELL_FILES = ['./', 'index.html', 'app.js', 'player.js', 'select.js', 'i18n.js', 'config.js', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png'];
 const MAX_IMAGES = 250;
@@ -101,6 +101,8 @@ self.addEventListener('message', (event) => {
 self.addEventListener('push', (event) => {
   let data = {};
   try { data = event.data ? event.data.json() : {}; } catch { data = { body: event.data && event.data.text() }; }
+  // Article envoyé par un ami : pastille sur l'icône de l'app (effacée en ouvrant Amis).
+  if (data.url && data.url.includes('#recus')) { try { self.navigator.setAppBadge?.(1); } catch { /* */ } }
   event.waitUntil(self.registration.showNotification(data.title || 'Clair', {
     body: data.body || '',
     icon: 'icon-180.png',

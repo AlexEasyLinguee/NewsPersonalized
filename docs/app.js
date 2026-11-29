@@ -407,6 +407,7 @@ function pushPrefs() {
   return {
     evening: { on: !!settings.eveningOn, hour: settings.eveningHour || 20 },
     flash: { on: !!settings.flashAlert },
+    morning: { on: settings.morningPush !== false },
     tz: -new Date().getTimezoneOffset(),
     priorities: on ? priorityGroups(settings).map((g) => ({ label: g.label, keywords: (g.keywords || []).slice(0, 12) })) : [],
   };
@@ -420,7 +421,7 @@ async function syncPushLang(force = true) {
   const sub = await pushSub().catch(() => null);
   if (!sub) return;
   const body = { subscription: sub.toJSON(), lang: settings.lang, token: me?.token, ...pushPrefs() };
-  const sig = JSON.stringify([body.lang, body.token, body.evening, body.flash, body.tz, body.priorities]);
+  const sig = JSON.stringify([body.lang, body.token, body.evening, body.flash, body.morning, body.tz, body.priorities]);
   if (!force && store.get('pushSig', '') === sig) return; // rien n'a changé : pas d'appel
   const res = await fetch(`${PUSH_BASE}/push/subscribe`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null);
   if (res?.ok) store.set('pushSig', sig);
@@ -451,6 +452,14 @@ function pushSection() {
       ${btn ? `<button type="button" class="${st === 'on' ? 'outline-btn' : 'cta'}" data-push style="width:100%;margin:0">${esc(btn)}</button>` : ''}
       ${st === 'on' ? `<div class="evening">
         <div class="count-row" style="padding:0;border:0">
+          <div><div style="font-weight:700">${esc(t('morning_title'))}</div><div class="small">${esc(t('morning_sub'))}</div></div>
+          <button type="button" class="toggle" data-morning aria-pressed="${settings.morningPush !== false}">${esc(settings.morningPush !== false ? t('eve_on') : t('eve_off'))}</button>
+        </div>
+        <div class="count-row" style="padding:0;border:0">
+          <div><div style="font-weight:700">${esc(t('share_push_title'))}</div><div class="small">${esc(t('share_push_sub'))}</div></div>
+          <span class="small" style="font-weight:700;color:var(--green)">${esc(t('eve_on'))}</span>
+        </div>
+        <div class="count-row" style="padding:0;border:0">
           <div><div style="font-weight:700">${esc(t('eve_title'))}</div><div class="small">${esc(t('eve_sub'))}</div></div>
           <button type="button" class="toggle" data-evening aria-pressed="${!!settings.eveningOn}">${esc(settings.eveningOn ? t('eve_on') : t('eve_off'))}</button>
         </div>
@@ -479,7 +488,7 @@ function show(tab) {
   if (tab === 'reglages') renderSettings();
   if (tab === 'profil') renderProfileForm();
   if (tab === 'favoris') renderFavs();
-  if (tab === 'amis') { renderAmis(); refreshInbox(); refreshLikes(); }
+  if (tab === 'amis') { renderAmis(); refreshInbox(); refreshLikes(); try { navigator.clearAppBadge?.(); } catch { /* */ } }
   if (tab === 'fil') updateProgress();
   window.scrollTo(0, 0);
 }
@@ -972,6 +981,11 @@ $('#settings').addEventListener('click', (e) => {
     renderLocal();
     return renderSettings();
   }
+  if (b.hasAttribute('data-morning')) {
+    settings.morningPush = settings.morningPush === false;
+    saveSettings();
+    return renderSettings();
+  }
   if (b.hasAttribute('data-flash-alert')) {
     settings.flashAlert = !settings.flashAlert;
     if (settings.flashAlert && !priorityGroups(settings).length) toast(t('eve_no_prio'));
@@ -1244,8 +1258,15 @@ function renderAmis() {
     return;
   }
   const shared = inbox;
+  const pst = pushState();
+  const notifCard = pst === 'on' || pst === 'unsupported' ? '' : `<section class="profile-box notif-card" style="margin-top:14px">
+      <p style="margin:0 0 10px;font-weight:700">🔔 ${esc(t('share_push_cta_title'))}</p>
+      <p class="small" style="margin:0 0 12px;line-height:1.5">${esc(pst === 'available' ? t('share_push_cta_sub') : t(`push_${pst}`))}</p>
+      ${pst === 'available' ? `<button type="button" class="cta" data-push style="width:100%;margin:0">${esc(t('share_push_btn'))}</button>` : ''}
+    </section>`;
   box.innerHTML = `
     <h1>${esc(t('amis_title'))}</h1>
+    ${notifCard}
     <section class="profile-box" style="margin-top:14px">
       <p class="small" style="margin:0 0 4px">${esc(t('your_code'))}</p>
       <div class="code-row"><b class="friend-code">${esc(me.code)}</b><span class="small">${esc(me.name)}</span></div>
@@ -1256,7 +1277,7 @@ function renderAmis() {
     </section>
     <section style="margin-top:20px">
       <h2>${esc(t('my_friends'))}</h2>
-      <div class="tags">${friends.map((f) => `<span class="tag">${esc(f.name)}<button type="button" data-unfriend="${esc(f.code)}" aria-label="${esc(t('remove', f.name))}">×</button></span>`).join('') || `<p class="small" style="margin:0">${esc(t('no_friends'))}</p>`}</div>
+      <div class="tags">${friends.map((f) => `<span class="tag">${esc(f.name)}${f.notif === false ? ' <span title="' + esc(t('no_notif', f.name)) + '">🔕</span>' : ''}<button type="button" data-unfriend="${esc(f.code)}" aria-label="${esc(t('remove', f.name))}">×</button></span>`).join('') || `<p class="small" style="margin:0">${esc(t('no_friends'))}</p>`}</div>
       <form class="add-row" id="friend-form">
         <label class="hidden" for="friend-code">${esc(t('friend_code_label'))}</label>
         <input id="friend-code" maxlength="8" placeholder="${esc(t('friend_code_ph'))}" autocomplete="off" autocapitalize="characters">
@@ -1300,6 +1321,7 @@ $('#amis-body').addEventListener('click', async (e) => {
   if (card) markShareSeen(card.dataset.share);
   const b = e.target.closest('button');
   if (!b) return;
+  if (b.hasAttribute('data-push')) return togglePush(b, () => { renderAmis(); refreshInbox(); });
   if (b.hasAttribute('data-share-likes')) { await setShareLikes(!settings.shareLikes); return renderAmis(); }
   if (b.hasAttribute('data-invite')) {
     const text = t('invite_text', me.code);
@@ -1326,7 +1348,8 @@ function openSendSheet(item) {
   $('#sheet-body').innerHTML = ready ? `
     <h2>${esc(t('send_title'))}</h2>
     <p class="small" style="margin:0 0 12px">${esc(tx(item, 'title'))}</p>
-    <div class="tags">${friends.map((f, k) => `<button type="button" class="toggle" data-pick="${k}" aria-pressed="${friends.length === 1}">${esc(f.name)}</button>`).join('')}</div>
+    <div class="tags">${friends.map((f, k) => `<button type="button" class="toggle" data-pick="${k}" aria-pressed="${friends.length === 1}">${esc(f.name)}${f.notif === false ? ' 🔕' : ''}</button>`).join('')}</div>
+    ${friends.some((f) => f.notif === false) ? `<p class="small" style="margin:8px 0 0;line-height:1.4">🔕 ${esc(t('send_quiet_hint'))}</p>` : ''}
     <label class="hidden" for="send-note">${esc(t('send_note_ph'))}</label>
     <textarea id="send-note" maxlength="280" placeholder="${esc(t('send_note_ph'))}"></textarea>
     <button type="button" class="cta" data-send style="margin:14px 0 0;width:100%">${esc(t('send_btn'))}</button>
@@ -1351,8 +1374,8 @@ $('#sheet').addEventListener('click', async (e) => {
     b.disabled = true;
     const { shared, why, score, group, id, shareId, ...item } = sending;
     try {
-      await api('/share', { token: me.token, to: to.map((f) => f.code), item, note: $('#send-note').value.trim() });
-      toast(t('sent_to', to.map((f) => f.name).join(', ')));
+      const r = await api('/share', { token: me.token, to: to.map((f) => f.code), item, note: $('#send-note').value.trim() });
+      toast((r?.quiet || []).length ? t('sent_quiet', r.quiet.join(', ')) : t('sent_to', to.map((f) => f.name).join(', ')));
       haptic(); ding();
       closeSheet();
     } catch { b.disabled = false; toast(t('friends_error')); }
@@ -1686,7 +1709,13 @@ $('#ess-sub').textContent = t('loading');
 load().then(refreshInbox).then(refreshLikes).then(() => setTimeout(checkNewEdition, 1500));
 // Une fois par jour : l'app a été ouverte, donc le rappel du soir n'est pas ignoré.
 if (store.get('seenDay', '') !== dayKey()) { store.set('seenDay', dayKey()); setTimeout(() => syncProgress({}), 3000); }
-setTimeout(() => syncPushLang(false), 3500); // fuseau horaire ou réglages changés depuis le dernier envoi
+// Fuseau horaire ou réglages changés depuis le dernier envoi ; et une fois par jour, on renvoie l'abonnement
+// (il garde le lien avec ton profil Amis à jour, pour être prévenu des articles envoyés par tes amis).
+setTimeout(() => {
+  const daily = store.get('pushSyncDay', '') !== dayKey();
+  if (daily) store.set('pushSyncDay', dayKey());
+  syncPushLang(daily);
+}, 3500);
 updateBadge();
 if (!store.get('onboarded', false)) show('profil');
 else handleHash();

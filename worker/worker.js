@@ -356,7 +356,7 @@ async function notifyMorning(env) {
       if (!rec) continue;
       const local = now + (rec.tz ?? 60) * 60e3;
       const today = localDay(local);
-      if (new Date(local).getUTCHours() !== 6 || rec.lastMorning === today) continue;
+      if (rec.morning?.on === false || new Date(local).getUTCHours() !== 6 || rec.lastMorning === today) continue;
       vapid ||= await getVapid(env);
       try {
         const status = await sendPush(rec.sub, messages[rec.lang] || messages.fr, vapid, PUSH_SUBJECT);
@@ -423,6 +423,7 @@ async function handlePush(path, request, env, origin) {
     if (Number.isFinite(Number(body.tz))) rec.tz = Math.max(-720, Math.min(840, Math.round(Number(body.tz))));
     // Sujets prioritaires : gardés seulement si le rappel du soir est activé.
     if (body.flash) rec.flash = { on: !!body.flash.on };
+    if (body.morning) rec.morning = { on: !!body.morning.on };
     // Sujets prioritaires : gardés seulement si le rappel du soir ou l'alerte flash est activé.
     if (Array.isArray(body.priorities)) rec.priorities = rec.evening?.on || rec.flash?.on ? cleanGroups(body.priorities, 5) : [];
     if (rec.evening?.on && !old.evening?.on) rec.ignored = 0;
