@@ -107,19 +107,29 @@ export function matchGroups(item, groups, loose = false) {
 const STOP = new Set(('les des une pour par sur dans avec aux est sont qui que ses son leur plus apres avant entre lors face sans sous vers chez cette ces mais elle ils nous vous tout tous toute pas comme encore deja '
   + 'the and for with from that this into over after amid says said new will has have are was its their about than').split(' '));
 const sigCache = new WeakMap();
+// Mots significatifs d'un titre, avec une racine simple (« approves » = « approve », « stabilization » = « stabilisation »).
+function wordSet(text, extra) {
+  return new Set(words([text, ...extra].join(' ')).trim().split(' ')
+    .filter((w) => w.length >= 3 && !STOP.has(w))
+    .map((w) => (w.length > 4 ? w.replace(/iz/g, 'is').replace(/(es|s|e)$/, '') : w)));
+}
+// Une signature par version du titre (français, anglais, langue d'origine) : deux articles sur la même
+// histoire se ressemblent souvent plus dans la langue d'origine que dans leurs traductions.
 function signature(item) {
   if (!sigCache.has(item)) {
-    const set = new Set(words([item.title, ...(item.tags || []), ...(item.places || [])].join(' '))
-      .trim().split(' ').filter((w) => w.length >= 3 && !STOP.has(w)));
-    sigCache.set(item, set);
+    const extra = [...(item.tags || []), ...(item.places || [])];
+    sigCache.set(item, [item.title, item.title_en, item.orig_title].map((t) => (t ? wordSet(t, extra) : null)));
   }
   return sigCache.get(item);
 }
-export function sameStory(a, b) {
-  const A = signature(a), B = signature(b);
+const close = (A, B) => {
   let shared = 0;
   for (const w of A) if (B.has(w)) shared++;
   return shared >= 3 && shared / Math.min(A.size, B.size) >= 0.45;
+};
+export function sameStory(a, b) {
+  const A = signature(a), B = signature(b);
+  return A.some((x, k) => x && B[k] && close(x, B[k]));
 }
 // Garde une seule version de chaque histoire : la plus importante, de préférence avec photo.
 export function dedupe(items) {
